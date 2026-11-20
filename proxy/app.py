@@ -11,15 +11,25 @@
 - 报文与回包原样透传，不做任何修改；
 - 当前目标保存在 SQLite，重启后保留；会话全在内存，重启即清空；
 - 切换目标时先落库再生效，保存失败则保留原目标；
-- Flask 网页可切换目标、发送试传报文、查看会话与报文日志（实际去向/回包）。
+- 检修通知：网页选中活动会话并填正文，代理把通知交给该会话固定接收器，
+  由接收器沿同一上游 UDP 通道主动下发；只有 ID 与在途通知匹配的下发正文
+  才原样送到终端并判「已转发」，3 秒内无确认判「未确认」且通知作废；
+  普通回包即使正文相同也不会被当成通知；
+- 页面选择带代理实例标识与会话令牌：过期会话、重启前的旧页面一律拒绝；
+  在途通知不会交给复用同 IP:端口的新会话；
+- 试传区可启动本地模拟终端保活会话，并显示其实收的 UDP 内容；
+- Flask 网页可切换目标、发送试传报文、下发检修通知、查看会话/通知/报文日志。
 """
 
 import asyncio
+import collections
 import os
+import re
 import socket
 import sqlite3
 import threading
 import time
+import uuid
 
 from flask import Flask, flash, jsonify, redirect, render_template, request, url_for
 
@@ -38,6 +48,40 @@ UPSTREAM_PORT_MAX = int(os.environ.get("UPSTREAM_PORT_MAX", "29999"))
 # 保证旧会话迟到的回包不会被复用同端口的新会话收到。应大于接收器最大回包延迟。
 UPSTREAM_PORT_COOLDOWN = float(os.environ.get("UPSTREAM_PORT_COOLDOWN", "30"))
 LOG_KEEP = int(os.environ.get("LOG_KEEP", "1000"))
+
+# 检修通知：网页提交后由接收器沿该会话原上游 UDP 通道主动下发，
+# 等待接收器确认的最长时间（秒）。超时即「未确认」，通知作废。
+NOTIFY_CONFIRM_TIMEOUT = float(os.environ.get("NOTIFY_CONFIRM_TIMEOUT", "3"))
+# 代理实例标识：随页面一起下发，重启后变化，用于拒绝旧页面提交的选择。
+BOOT_ID = uuid.uuid4().hex
+# 接收器确认回包的应用层约定（同一 UDP 通道，靠标识区分，正文相同也不算确认）。
+#   代理 → 接收器：NOTIFY-REQ:<32位id>:<正文>
+#   接收器 → 代理：NOTIFY-PUSH:<32位id>:<正文>（沿原上游通道主动下发）
+# 代理只把 PUSH 中 ID 匹配的那条待确认通知的正文转发给终端；普通回包即使正文
+# 与通知完全相同，因为没有 ID 也不会被当成这次通知。
+NOTIFY_REQ_PREFIX = b"NOTIFY-REQ:"
+NOTIFY_PUSH_PREFIX = b"NOTIFY-PUSH:"
+NOTIFY_ID_RE = rb"[0-9a-f]{32}"
+NOTIFY_PUSH_RE = re.compile(
+    rb"^" + re.escape(NOTIFY_PUSH_PREFIX) + rb"(" + NOTIFY_ID_RE + rb"):(.*)$", re.S)
+NOTIFY_REQ_RE = re.compile(
+    rb"^" + re.escape(NOTIFY_REQ_PREFIX) + rb"(" + NOTIFY_ID_RE + rb"):(.*)$", re.S)
+# 通知正文上限：控制帧需一次放进一个 UDP 报文。
+NOTIFY_MAX_BYTES = int(os.environ.get("NOTIFY_MAX_BYTES", "1024"))
+# 网页状态轮询 / 日志展示用。
+NOTIFY_KEEP = int(os.environ.get("NOTIFY_KEEP", "50"))
+# 试传区模拟终端：默认保活间隔（秒），须小于会话空闲超时。
+SIM_INTERVAL = float(os.environ.get("SIM_INTERVAL", "2"))
+SIM_KEEP = int(os.environ.get("SIM_KEEP", "100"))
+# 模拟终端的保活帧：只维持会话，接收器不处理、代理不记日志。
+SIM_KEEPALIVE = b"\x00\x00SIM-KEEP"
+
+NOTIFY_STATE_LABELS = {
+    "pending": "等待确认",
+    "forwarded": "已转发",
+    "unconfirmed": "未确认",
+    "void": "已作废",
+}
 
 RECEIVERS = {
     "A": (
@@ -208,13 +252,15 @@ class PortAllocator:
 # ---------------- 会话与转发 ----------------
 class Session:
     __slots__ = (
-        "id", "client_addr", "receiver_name", "receiver_addr",
+        "id", "token", "client_addr", "receiver_name", "receiver_addr",
         "upstream_port", "transport", "state", "closed",
         "created", "last_activity", "pending",
     )
 
     def __init__(self, sid, client_addr):
         self.id = sid
+        # 页面选择会话时须回传此令牌：旧页面、过期会话、重启前的页面都无法伪造选择。
+        self.token = uuid.uuid4().hex
         self.client_addr = client_addr
         self.receiver_name = ""
         self.receiver_addr = None
@@ -225,6 +271,41 @@ class Session:
         self.created = time.monotonic()
         self.last_activity = self.created
         self.pending = []
+
+
+class Notification:
+    """一次检修通知。仅在内存中存在：重启即消失，旧页面也会被 BOOT_ID 拒绝。"""
+
+    __slots__ = ("id", "session_id", "session", "client", "receiver", "body",
+                 "state", "note", "created", "updated", "event", "task")
+
+    def __init__(self, session, body):
+        self.id = uuid.uuid4().hex
+        self.session_id = session.id
+        self.session = session
+        self.client = fmt_addr(session.client_addr)
+        self.receiver = session.receiver_name
+        self.body = body
+        self.state = "pending"  # pending -> forwarded | unconfirmed | void
+        self.note = ""
+        self.created = time.time()
+        self.updated = self.created
+        self.event = None  # asyncio.Event，在事件循环线程中创建
+        self.task = None
+
+    def snapshot(self):
+        return {
+            "id": self.id,
+            "session_id": self.session_id,
+            "client": self.client,
+            "receiver": self.receiver,
+            "body": preview(self.body),
+            "state": self.state,
+            "state_label": NOTIFY_STATE_LABELS.get(self.state, self.state),
+            "note": self.note,
+            "created": fmt_ts(self.created),
+            "updated": fmt_ts(self.updated),
+        }
 
 
 class ClientProtocol(asyncio.DatagramProtocol):
@@ -257,6 +338,20 @@ class UpstreamProtocol(asyncio.DatagramProtocol):
         pass  # 如对端 ICMP 不可达，忽略
 
 
+class SimProtocol(asyncio.DatagramProtocol):
+    """试传区的本地模拟终端：只保持会话、记录实收内容，不主动发通知。"""
+
+    def __init__(self, state, sim):
+        self.state = state
+        self.sim = sim
+
+    def datagram_received(self, data, addr):
+        self.state.on_sim_datagram(self.sim, data, addr)
+
+    def error_received(self, exc):
+        pass
+
+
 class ProxyState:
     def __init__(self, store):
         self.store = store
@@ -266,6 +361,8 @@ class ProxyState:
         self.lock = threading.RLock()
         self.next_session_id = 1
         self.ports = PortAllocator(UPSTREAM_PORT_MIN, UPSTREAM_PORT_MAX, UPSTREAM_PORT_COOLDOWN)
+        self.notifications = {}  # id -> Notification（最近 NOTIFY_KEEP 条，保序）
+        self.sim_clients = {}  # sim_id -> 模拟终端
 
     async def start(self):
         transport, _ = await self.loop.create_datagram_endpoint(
@@ -347,6 +444,7 @@ class ProxyState:
             self.close_session(sess, f"open-failed: {exc}")
 
     def _forward(self, sess, data):
+        is_keepalive = data == SIM_KEEPALIVE
         with self.lock:
             if sess.closed or sess.transport is None:
                 return
@@ -357,8 +455,9 @@ class ProxyState:
             self.store.log("event", client=fmt_addr(sess.client_addr), session_id=sess.id,
                            note=f"转发失败: {exc}")
             return
-        self.store.log("c2r", client=fmt_addr(sess.client_addr), session_id=sess.id,
-                       receiver=sess.receiver_name, payload=preview(data))
+        if not is_keepalive:
+            self.store.log("c2r", client=fmt_addr(sess.client_addr), session_id=sess.id,
+                           receiver=sess.receiver_name, payload=preview(data))
 
     # ---- 接收器方向 ----
     def on_upstream_datagram(self, sess, data):
@@ -376,9 +475,144 @@ class ProxyState:
                                note="回包到达时会话已过期，已丢弃")
                 return
             sess.last_activity = now
+            # 接收器下发帧：接收器沿原上游通道主动推送，带本次通知的 ID。
+            # 只有 ID 与一条仍在等待的通知匹配、且属于本会话时才把正文转给终端；
+            # 普通回包即使正文与通知完全相同，因为没有 ID 也不会被当成这次通知。
+            # 未知或已作废的 ID（含重启后迟到的下发）一律拦截，绝不原样透传。
+            push = NOTIFY_PUSH_RE.match(data)
+            if push:
+                self._on_notify_push(sess, push.group(1).decode(), push.group(2))
+                return
+            if data.startswith(NOTIFY_REQ_PREFIX):
+                # 接收器把控制帧原样回显（未处理）：这不是确认，丢弃以免误导值班员。
+                self.store.log("drop", client=fmt_addr(sess.client_addr), session_id=sess.id,
+                               receiver=sess.receiver_name, payload=preview(data),
+                               note="接收器未处理通知控制帧（原样回显），不作为确认")
+                return
         self.client_transport.sendto(data, sess.client_addr)  # 原样送回该客户端
         self.store.log("r2c", client=fmt_addr(sess.client_addr), session_id=sess.id,
                        receiver=sess.receiver_name, payload=preview(data))
+
+    # ---- 检修通知（接收器沿原上游通道主动下发） ----
+    def start_notification(self, sess, body):
+        """在事件循环线程中发起一次通知；返回 Notification，调用方据其结论渲染。"""
+        with self.lock:
+            n = Notification(sess, body)
+            n.event = asyncio.Event()
+            self.notifications[n.id] = n
+            while len(self.notifications) > NOTIFY_KEEP:
+                self.notifications.pop(next(iter(self.notifications)))
+            sess.last_activity = time.monotonic()
+            self.store.log("notify", client=n.client, session_id=sess.id,
+                           receiver=sess.receiver_name, payload=preview(body),
+                           note=f"通知 {n.id[:8]} 下发中（接收器 {sess.receiver_name} 主动下发）")
+            n.task = self.loop.create_task(self._notify_flow(n))
+            return n
+
+    def notify_sync(self, session_id, token, body):
+        """网页线程入口：校验页面选择后，把通知交给事件循环发起。"""
+        fut = asyncio.run_coroutine_threadsafe(
+            self._notify_entry(session_id, token, body), self.loop)
+        return fut.result(timeout=NOTIFY_CONFIRM_TIMEOUT + 5)
+
+    async def _notify_entry(self, session_id, token, body):
+        with self.lock:
+            sess = next((s for s in self.sessions.values() if s.id == session_id), None)
+            if sess is None or sess.closed:
+                return {"ok": False, "code": "stale",
+                        "error": "所选会话已过期，请刷新页面后重选"}
+            if sess.token != token:
+                return {"ok": False, "code": "stale",
+                        "error": "页面上的会话选择已失效（会话已重建或代理重启），请刷新页面后重选"}
+            if sess.state != "open" or sess.transport is None:
+                return {"ok": False, "code": "stale",
+                        "error": "所选会话尚未就绪或已关闭，请刷新页面后重选"}
+        n = self.start_notification(sess, body)
+        await asyncio.wait([n.task])
+        return {"ok": True, "notification": n.snapshot()}
+
+    async def _notify_flow(self, n):
+        sess = n.session
+        frame = NOTIFY_REQ_PREFIX + n.id.encode() + b":" + n.body
+        try:
+            with self.lock:
+                if n.state != "pending":
+                    return
+                if sess.closed or self.sessions.get(sess.client_addr) is not sess:
+                    self._finish_notify(n, "unconfirmed", "会话已过期，通知作废，未下发")
+                    return
+                transport = sess.transport
+            if transport is None:
+                self._finish_notify(n, "unconfirmed", "上游通道不可用，通知未下发")
+                return
+            transport.sendto(frame)  # 同一上游 UDP 通道，由接收器主动下发
+            self.store.log("notify", client=n.client, session_id=sess.id,
+                           receiver=sess.receiver_name, payload=preview(n.body),
+                           note=f"通知 {n.id[:8]} 已交给接收器 {n.receiver}，等待下发确认")
+            await asyncio.wait_for(n.event.wait(), NOTIFY_CONFIRM_TIMEOUT)
+        except asyncio.TimeoutError:
+            self._finish_notify(n, "unconfirmed",
+                                f"接收器 {n.receiver} 失联或 {NOTIFY_CONFIRM_TIMEOUT:g}s 内未确认；"
+                                "通知随即作废")
+        except asyncio.CancelledError:
+            self._finish_notify(n, "void", "通知已作废（会话关闭）")
+            raise
+        except Exception as exc:
+            self._finish_notify(n, "unconfirmed", f"下发失败：{exc}；通知随即作废")
+        else:
+            self._finish_notify(n, "forwarded", f"接收器 {n.receiver} 已确认下发")
+
+    def _on_notify_push(self, sess, notify_id, body):
+        """调用方持有 self.lock。接收器主动下发的正文只有在 ID 匹配时才转给终端。"""
+        n = self.notifications.get(notify_id)
+        if n is None or n.state != "pending" or n.session is not sess:
+            self.store.log("drop", client=fmt_addr(sess.client_addr), session_id=sess.id,
+                           receiver=sess.receiver_name, payload=preview(body),
+                           note=f"不属于本会话或已作废的通知下发 {notify_id[:8]}，已拦截")
+            return
+        if body != n.body:
+            self.store.log("drop", client=fmt_addr(sess.client_addr), session_id=sess.id,
+                           receiver=sess.receiver_name, payload=preview(body),
+                           note=f"通知 {n.id[:8]} 下发正文与原文不一致，作为伪造拦截")
+            return
+        # 代理把通知原文发往所选终端，随后判「已转发」。
+        self.client_transport.sendto(body, sess.client_addr)
+        self.store.log("notify", client=n.client, session_id=sess.id, receiver=n.receiver,
+                       payload=preview(body), note=f"通知 {n.id[:8]} 正文已原样下发到终端")
+        self._finish_notify_locked(n, "forwarded", f"接收器 {n.receiver} 已确认下发")
+        n.event.set()
+
+    def _finish_notify(self, n, state, note):
+        with self.lock:
+            self._finish_notify_locked(n, state, note)
+
+    def _finish_notify_locked(self, n, state, note):
+        """调用方需持有 self.lock。只有仍在等待的通知才会被定论。"""
+        if n.state != "pending":
+            return
+        n.state = state
+        n.note = note
+        n.updated = time.time()
+        self.store.log("notify", client=n.client, session_id=n.session_id,
+                       receiver=n.receiver, payload=preview(n.body),
+                       note=f"通知 {n.id[:8]} {NOTIFY_STATE_LABELS[state]}：{note}")
+
+    def cancel_notifications(self, sess, reason):
+        """会话关闭时在途通知立即作废。调用方需持有 self.lock。"""
+        for n in list(self.notifications.values()):
+            if n.session is not sess:
+                continue
+            if n.state == "pending":
+                n.state = "void"
+                n.note = reason
+                n.updated = time.time()
+            if n.task is not None and not n.task.done():
+                n.task.cancel()
+
+    def snapshot_notifications(self):
+        with self.lock:
+            return [n.snapshot() for n in sorted(
+                self.notifications.values(), key=lambda x: x.created, reverse=True)]
 
     # ---- 会话生命周期 ----
     def _close_session(self, sess, reason):
@@ -395,6 +629,7 @@ class ProxyState:
             transport.close()  # 迟到的回包到此端口将被系统丢弃
         if port is not None:
             self.ports.release(port)  # 进入冷却期，冷却内不再分配
+        self.cancel_notifications(sess, f"会话关闭（{reason}），在途通知作废")
         self.store.log("event", client=fmt_addr(sess.client_addr), session_id=sess.id,
                        receiver=sess.receiver_name, note=f"会话关闭（{reason}）")
 
@@ -415,17 +650,86 @@ class ProxyState:
     def snapshot_sessions(self):
         now = time.monotonic()
         with self.lock:
+            sims = {("127.0.0.1", s["port"]): sid for sid, s in self.sim_clients.items()}
             return [
                 {
                     "id": s.id,
+                    "token": s.token,
                     "client": fmt_addr(s.client_addr),
                     "receiver": s.receiver_name or "?",
                     "upstream_port": s.upstream_port,
                     "state": s.state,
                     "idle": round(now - s.last_activity, 1),
                     "age": round(now - s.created, 1),
+                    "sim_id": sims.get(s.client_addr),
                 }
                 for s in sorted(self.sessions.values(), key=lambda x: x.id)
+            ]
+
+    # ---- 试传区：本地模拟终端 ----
+    # 模拟终端绑定固定本地端口的 UDP 套接字，按固定间隔向代理发空报文保活，
+    # 使会话不过期；它自己不发通知，通知由接收器沿同一上游通道主动下发到它。
+    def start_sim(self, port=None):
+        fut = asyncio.run_coroutine_threadsafe(self._start_sim(port), self.loop)
+        return fut.result(timeout=5)
+
+    async def _start_sim(self, port):
+        sim_id = uuid.uuid4().hex[:12]
+        sim = {"id": sim_id, "transport": None, "port": None,
+               "received": collections.deque(maxlen=SIM_KEEP),
+               "task": None, "active": True, "next_seq": 1}
+        transport, _ = await self.loop.create_datagram_endpoint(
+            lambda: SimProtocol(self, sim), local_addr=("127.0.0.1", port or 0)
+        )
+        sim["transport"] = transport
+        sim["port"] = transport.get_extra_info("sockname")[1]
+        with self.lock:
+            self.sim_clients[sim_id] = sim
+        sim["task"] = self.loop.create_task(self._sim_loop(sim))
+        return {"id": sim_id, "client": f"127.0.0.1:{sim['port']}"}
+
+    async def _sim_loop(self, sim):
+        while True:
+            try:
+                # 保活帧维持会话；接收器不处理它，代理不记录它。
+                sim["transport"].sendto(SIM_KEEPALIVE, ("127.0.0.1", UDP_LISTEN_PORT))
+            except OSError:
+                pass
+            await asyncio.sleep(SIM_INTERVAL)
+
+    def stop_sim(self, sim_id):
+        fut = asyncio.run_coroutine_threadsafe(self._stop_sim(sim_id), self.loop)
+        return fut.result(timeout=5)
+
+    async def _stop_sim(self, sim_id):
+        with self.lock:
+            sim = self.sim_clients.pop(sim_id, None)
+        if sim is None:
+            return False
+        if sim["task"] is not None:
+            sim["task"].cancel()
+        transport, sim["transport"] = sim["transport"], None
+        if transport is not None:
+            transport.close()
+        return True
+
+    def on_sim_datagram(self, sim, data, addr):
+        """模拟终端实收的 UDP 内容（保活回包为空，不展示）。"""
+        if not data:
+            return
+        with self.lock:
+            sim["received"].appendleft({
+                "ts": fmt_ts(time.time()),
+                "raw": preview(data),
+                "len": len(data),
+            })
+
+    def sim_snapshot(self):
+        with self.lock:
+            return [
+                {"id": sim["id"], "client": f"127.0.0.1:{sim['port']}",
+                 "received": list(sim["received"])}
+                for sim in self.sim_clients.values()
             ]
 
 
@@ -443,6 +747,7 @@ DIRECTION_LABELS = {
     "r2c": "接收器→客户端",
     "event": "事件",
     "drop": "丢弃",
+    "notify": "检修通知",
 }
 
 
@@ -464,6 +769,10 @@ def index():
         idle_timeout=SESSION_IDLE_TIMEOUT,
         udp_listen_port=UDP_LISTEN_PORT,
         last_test=lt,
+        boot_id=BOOT_ID,
+        confirm_timeout=NOTIFY_CONFIRM_TIMEOUT,
+        notify_max_bytes=NOTIFY_MAX_BYTES,
+        sim_interval=SIM_INTERVAL,
     )
 
 
@@ -475,7 +784,11 @@ def api_state():
         "target": store.get_target(),
         "receivers": {k: f"{h}:{p}" for k, (h, p) in RECEIVERS.items()},
         "idle_timeout": SESSION_IDLE_TIMEOUT,
+        "boot_id": BOOT_ID,
+        "confirm_timeout": NOTIFY_CONFIRM_TIMEOUT,
         "sessions": state.snapshot_sessions(),
+        "sim": state.sim_snapshot(),
+        "notifications": state.snapshot_notifications(),
         "messages": [_format_message(m) for m in store.recent_messages(100)],
         "last_test": lt,
     })
@@ -505,6 +818,85 @@ def test():
     with _last_test_lock:
         _last_test = result
     return redirect(url_for("index"))
+
+
+@app.post("/notify")
+def notify():
+    """值班员选一条活动会话，填通知正文；由接收器沿该会话原上游通道主动下发。"""
+    boot_id = request.form.get("boot_id", "")
+    session_id = request.form.get("session_id", "")
+    token = request.form.get("session_token", "")
+    body = request.form.get("body", "")
+    if boot_id != BOOT_ID:
+        flash("页面来自代理重启之前，已失效。请刷新页面后重新选择会话。", "error")
+        return redirect(url_for("index"))
+    if not body.strip():
+        flash("通知正文不能为空。", "error")
+        return redirect(url_for("index"))
+    raw = body.encode()
+    if len(raw) > NOTIFY_MAX_BYTES:
+        flash(f"通知正文过长（{len(raw)}B），上限 {NOTIFY_MAX_BYTES}B。", "error")
+        return redirect(url_for("index"))
+    try:
+        sid = int(session_id)
+    except (TypeError, ValueError):
+        flash("请选择一条活动会话。", "error")
+        return redirect(url_for("index"))
+    try:
+        res = state.notify_sync(sid, token, raw)
+    except Exception as exc:
+        flash(f"通知下发异常：{exc}", "error")
+        return redirect(url_for("index"))
+    if not res.get("ok"):
+        flash(res.get("error", "通知未发出"), "error")
+        return redirect(url_for("index"))
+    n = res["notification"]
+    if n["state"] == "forwarded":
+        flash(f"通知 {n['id'][:8]} 已转发（接收器 {n['receiver']} 已确认下发）。", "ok")
+    else:
+        flash(f"通知 {n['id'][:8]} {n['state_label']}：{n['note']}。该通知已作废。", "error")
+    return redirect(url_for("index"))
+
+
+@app.post("/api/sim/start")
+def sim_start():
+    data = request.get_json(silent=True) or request.form
+    port = str(data.get("port", "") or "").strip()
+    try:
+        port = int(port) if port else None
+    except ValueError:
+        return jsonify({"ok": False, "error": "端口无效"}), 400
+    try:
+        sim = state.start_sim(port)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"启动模拟终端失败：{exc}"}), 400
+    return jsonify({"ok": True, "sim": sim})
+
+
+@app.post("/api/sim/stop")
+def sim_stop():
+    data = request.get_json(silent=True) or request.form
+    return jsonify({"ok": state.stop_sim(str(data.get("sim_id", "")))})
+
+
+@app.post("/api/notify")
+def api_notify():
+    """JSON 版：返回通知结论，便于脚本与页面即时展示。"""
+    data = request.get_json(silent=True) or request.form
+    if data.get("boot_id", "") != BOOT_ID:
+        return jsonify({"ok": False, "code": "stale",
+                        "error": "页面来自代理重启之前，已失效，请刷新后重选"}), 409
+    body = (data.get("body") or "").encode()
+    try:
+        sid = int(data.get("session_id", ""))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "请选择一条活动会话"}), 400
+    if not body.strip():
+        return jsonify({"ok": False, "error": "通知正文不能为空"}), 400
+    if len(body) > NOTIFY_MAX_BYTES:
+        return jsonify({"ok": False, "error": "通知正文过长"}), 400
+    res = state.notify_sync(sid, data.get("session_token", ""), body)
+    return jsonify(res), (200 if res.get("ok") else 409)
 
 
 def run_test(payload, delay_s, client_port_s, wait_s):

@@ -9,7 +9,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -41,6 +43,18 @@ def http_post(path, data):
         BASE + path, data=urllib.parse.urlencode(data).encode(), timeout=40
     ) as r:
         return r.status
+
+
+def http_json(path, data):
+    req = urllib.request.Request(
+        BASE + path, data=json.dumps(data).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read() or b"{}")
 
 
 def wait_http_up(timeout=20):
@@ -80,24 +94,241 @@ def log_entries(client=None, direction=None, text=None):
     return out
 
 
-def start_receiver(name, port, logdir):
+def start_receiver(name, port, logdir, extra_env=None):
     env = dict(os.environ, RECEIVER_NAME=name, LISTEN_PORT=str(port), REPLY_DELAY="0")
+    if extra_env:
+        env.update(extra_env)
     log = open(os.path.join(logdir, f"receiver-{name}.log"), "w")
     return subprocess.Popen([sys.executable, RECEIVER_PY], env=env,
                             stdout=log, stderr=subprocess.STDOUT)
 
 
-def start_proxy(db_path, logdir, tag):
+def start_proxy(db_path, logdir, tag, extra_env=None):
     env = dict(
         os.environ,
         UDP_LISTEN_PORT=str(UDP_PORT), HTTP_PORT=str(HTTP_PORT),
         RECEIVER_A_HOST="127.0.0.1", RECEIVER_A_PORT="19001",
         RECEIVER_B_HOST="127.0.0.1", RECEIVER_B_PORT="19002",
         SESSION_IDLE_TIMEOUT="5", DB_PATH=db_path,
+        UPSTREAM_PORT_COOLDOWN="1",  # 本验证里端口只用来隔离，缩短冷却以加速用例
+        SIM_INTERVAL="1",
     )
+    if extra_env:
+        env.update(extra_env)
     log = open(os.path.join(logdir, f"proxy-{tag}.log"), "w")
     return subprocess.Popen([sys.executable, PROXY_PY], env=env,
                             stdout=log, stderr=subprocess.STDOUT)
+
+
+def session_for(client):
+    for s in http_get("/api/state")["sessions"]:
+        if s["client"] == client:
+            return s
+    return None
+
+
+def notify(session, body):
+    """通过 JSON 接口对指定会话发起一次检修通知。"""
+    st = http_get("/api/state")
+    return http_json("/api/notify", {
+        "boot_id": st["boot_id"], "session_id": session["id"],
+        "session_token": session["token"], "body": body,
+    })
+
+
+def drain(sock, seconds):
+    """收集 seconds 秒内 socket 收到的所有报文。"""
+    out = []
+    sock.settimeout(0.1)
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            out.append(sock.recv(65535))
+        except socket.timeout:
+            pass
+    return out
+
+
+def verify_notifications(tmp, proxy, db_path, procs):
+    """检修通知：主动下发、确认语义、旧页面选择、在途通知隔离、模拟终端。"""
+    print("--- 检修通知 ---")
+    ensure_target("A")
+
+    # 终端 A：开一条会话，通知应由接收器 A 沿原通道主动下发
+    term = udp_client()
+    client = f"127.0.0.1:{term.getsockname()[1]}"
+    term.send(b"hello-a")
+    term.settimeout(3)
+    term.recv(65535)
+    sess = session_for(client)
+    check("通知前能找到活动会话", sess is not None, str(sess))
+
+    status, data = notify(sess, "检修通知-001：请断开电源")
+    n = data.get("notification") or {}
+    check("通知经接收器 A 主动下发并显示已转发",
+          status == 200 and data.get("ok") and n.get("state") == "forwarded", str(data))
+    check("通知实际经由会话固定的接收器 A", n.get("receiver") == "A", str(n))
+    got = drain(term, 1.0)
+    check("终端收到通知原文（且只有一次）",
+          got.count("检修通知-001：请断开电源".encode()) == 1, str(got))
+
+    # 普通回包正文与通知相同：不能算作下一次通知
+    term.send(b"same-body")
+    term.settimeout(3)
+    check("普通报文仍原样回包", term.recv(65535) == b"same-body")
+    sess = session_for(client)
+    check("普通回包未改变会话", sess is not None)
+    status, data = notify(sess, "same-body")
+    n2 = data.get("notification") or {}
+    check("正文相同但仍有独立通知标识，判已转发",
+          data.get("ok") and n2.get("state") == "forwarded", str(data))
+    got = drain(term, 1.0)
+    check("终端每条通知只收到一次原文",
+          got.count(b"same-body") == 1, str(got))
+
+    # 旧页面 / 过期会话的选择被拒绝
+    old = dict(sess)
+    status, data = http_json("/api/notify", {
+        "boot_id": "0" * 32, "session_id": old["id"],
+        "session_token": old["token"], "body": "旧页面",
+    })
+    check("旧页面（旧 boot_id）的通知被拒绝", status == 409 and not data.get("ok"), str(data))
+    status, data = http_json("/api/notify", {
+        "boot_id": http_get("/api/state")["boot_id"], "session_id": old["id"],
+        "session_token": "0" * 32, "body": "伪造令牌",
+    })
+    check("伪造会话令牌的通知被拒绝", status == 409 and not data.get("ok"), str(data))
+
+    # 会话过期后，旧页面选择不得落到同 IP:端口复用的新会话
+    term.close()
+    time.sleep(6)
+    term = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    term.bind(("127.0.0.1", int(client.rsplit(":", 1)[1])))
+    term.connect(("127.0.0.1", UDP_PORT))
+    term.send(b"reborn")
+    term.settimeout(3)
+    term.recv(65535)
+    sess2 = session_for(client)
+    check("同 IP:端口重建了新会话", sess2 is not None and sess2["id"] != old["id"])
+    status, data = http_json("/api/notify", {
+        "boot_id": http_get("/api/state")["boot_id"], "session_id": old["id"],
+        "session_token": old["token"], "body": "过期会话通知",
+    })
+    check("过期会话上的旧选择被拒绝", status == 409 and not data.get("ok"), str(data))
+    check("新会话没收到旧页面发出的通知",
+          "过期会话通知".encode() not in drain(term, 1.0))
+
+    # 同一接收器上的两条会话互不串扰：通知只到所选终端
+    print("--- 通知只到所选终端 ---")
+    other = udp_client()
+    other_client = f"127.0.0.1:{other.getsockname()[1]}"
+    other.send(b"other-seed")
+    other.settimeout(3)
+    other.recv(65535)
+    s_other = session_for(other_client)
+    check("另一条会话就绪", s_other is not None, str(s_other))
+    sess_now = session_for(client)
+    status, data = notify(sess_now, "只给第一条会话")
+    check("通知已转发", (data.get("notification") or {}).get("state") == "forwarded", str(data))
+    check("所选终端收到通知", "只给第一条会话".encode() in drain(term, 1.0))
+    check("同一接收器的另一会话未收到该通知",
+          "只给第一条会话".encode() not in drain(other, 1.0))
+    other.close()
+
+    # 在途通知跨会话隔离：通知已交给接收器但尚未下发时，旧会话先过期、
+    # 同 IP:端口重建新会话，迟到的下发不得落到新会话。
+    print("--- 在途通知不交给复用同 IP:端口的新会话 ---")
+    proxy.terminate()
+    proxy.wait(timeout=10)
+    procs.append(start_receiver("slow", 19003, tmp, {"NOTIFY_DELAY": "2"}))
+    tight = start_proxy(db_path, tmp, "tight", extra_env={
+        "RECEIVER_A_PORT": "19003",
+        "SESSION_IDLE_TIMEOUT": "1",      # 会话先于通知下发过期
+        "NOTIFY_CONFIRM_TIMEOUT": "3",
+    })
+    procs.append(tight)
+    check("在途场景代理已启动", wait_http_up())
+    stale = udp_client()
+    stale_client = f"127.0.0.1:{stale.getsockname()[1]}"
+    stale.send(b"stale-seed")
+    stale.settimeout(3)
+    stale.recv(65535)
+    s5 = session_for(stale_client)
+    check("在途场景旧会话就绪", s5 is not None, str(s5))
+    threading.Thread(target=notify, args=(s5, "在途旧通知"), daemon=True).start()
+    stale.close()
+    time.sleep(1.6)  # 会话 1s 后过期，接收器 2s 才下发
+    reborn = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    reborn.bind(("127.0.0.1", int(stale_client.rsplit(":", 1)[1])))
+    reborn.connect(("127.0.0.1", UDP_PORT))
+    reborn.send(b"reborn2")
+    check("同端口新会话建立", b"reborn2" in drain(reborn, 1.0))
+    time.sleep(1.5)  # 等接收器迟到的下发
+    check("在途通知未落到复用端口的旧会话上",
+          "在途旧通知".encode() not in drain(reborn, 1.0))
+    check("新会话仍可正常收发", send_recv(reborn, b"reborn3") == b"reborn3")
+    tight.terminate()
+    tight.wait(timeout=10)
+
+    # 接收器失联：通知 3 秒内无确认 -> 未确认且作废
+    print("--- 接收器失联：未确认并作废 ---")
+    proxy.terminate()
+    proxy.wait(timeout=10)
+    dead = start_proxy(db_path, tmp, "dead", extra_env={
+        "RECEIVER_A_HOST": "127.0.0.1", "RECEIVER_A_PORT": "19999",
+    })
+    procs.append(dead)
+    check("失联场景代理已启动", wait_http_up())
+    term3 = udp_client()
+    client3 = f"127.0.0.1:{term3.getsockname()[1]}"
+    term3.send(b"seed")
+    time.sleep(0.3)
+    s3 = session_for(client3)
+    check("失联场景会话建立", s3 is not None, str(s3))
+    t0 = time.time()
+    status, data = notify(s3, "失联通知")
+    elapsed = time.time() - t0
+    n3 = data.get("notification") or {}
+    check("接收器失联时显示未确认",
+          data.get("ok") and n3.get("state") == "unconfirmed", str(data))
+    check("等待约 3 秒后判未确认", 2.5 <= elapsed <= 4.5, f"{elapsed:.2f}s")
+    check("未转发的通知随即作废（无回包可下发）",
+          not drain(term3, 0.5))
+    time.sleep(0.3)
+    e = log_entries(client3, "检修通知", "失联通知")
+    check("日志记录未确认", any("未确认" in m["note"] for m in e), str(e))
+
+    # 模拟终端：启动后保持会话，接收通知并显示实收内容
+    print("--- 试传区模拟终端 ---")
+    # 先恢复到接收器可用的正常代理
+    dead.terminate()
+    dead.wait(timeout=10)
+    healthy = start_proxy(db_path, tmp, "healthy")
+    procs.append(healthy)
+    check("恢复正常代理", wait_http_up())
+    status, sim = http_json("/api/sim/start", {})
+    check("模拟终端启动接口可用", status == 200 and sim.get("ok"), str(sim))
+    time.sleep(2.5)  # 等保活与建会话
+    sims = http_get("/api/state")["sim"]
+    check("模拟终端在列表中", len(sims) == 1, str(sims))
+    sim_client = sims[0]["client"]
+    s4 = session_for(sim_client)
+    check("模拟终端拥有活动会话（保活生效）", s4 is not None, str(s4))
+    status, data = notify(s4, "模拟终端通知-xyz")
+    n4 = data.get("notification") or {}
+    check("对模拟终端的通知判已转发",
+          data.get("ok") and n4.get("state") == "forwarded", str(data))
+    time.sleep(0.5)
+    sims = http_get("/api/state")["sim"]
+    raws = [r["raw"] for r in sims[0]["received"]]
+    check("模拟终端显示实收的 UDP 内容", "模拟终端通知-xyz" in raws, str(raws))
+    check("实收内容中不含内部通知标识",
+          all("NOTIFY-" not in r for r in raws), str(raws))
+
+
+def ensure_target(target):
+    if http_get("/api/state")["target"] != target:
+        http_post("/switch", {"target": target})
 
 
 def main():
@@ -212,6 +443,8 @@ def main():
         except Exception:
             failed = True
         check("保存失败时切换报错且保留原目标", failed and s.get_target() == "B")
+
+        verify_notifications(tmp, proxy, db_path, procs)
 
     finally:
         for p in procs:

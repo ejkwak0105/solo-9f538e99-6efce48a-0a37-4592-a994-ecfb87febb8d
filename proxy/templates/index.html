@@ -30,6 +30,21 @@
   form .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
   label { font-size: .85rem; }
   code { background: #8882; padding: 1px 5px; border-radius: 4px; }
+  textarea { padding: 6px 8px; border-radius: 6px; border: 1px solid #8888; width: 100%;
+             font: inherit; resize: vertical; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: .8rem;
+           border: 1px solid currentColor; white-space: nowrap; }
+  .badge.pending { color: #b26a00; }
+  .badge.forwarded { color: #2e7d32; }
+  .badge.unconfirmed { color: #c62828; }
+  .badge.void { color: #777; }
+  .mono { font-family: ui-monospace, monospace; }
+  .empty { opacity: .6; }
+  .sim-list { margin: 8px 0 0; padding: 0; list-style: none; }
+  .sim-list li { border-top: 1px dashed #8884; padding: 6px 0; font-size: .85rem; }
+  .sim-list .hdr { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .stale { background: #c6282833; border: 1px solid #c62828; border-radius: 6px;
+           padding: 6px 10px; margin: 6px 0; font-size: .85rem; }
 </style>
 </head>
 <body>
@@ -84,10 +99,55 @@
 </section>
 
 <section>
+  <h2>试传区：本地模拟终端</h2>
+  <p class="hint">启动一个本地模拟终端（固定 UDP 端口，每 {{ sim_interval }}s 自动保活），
+    使会话一直有效；随后可在下方「检修通知」里选中它并下发通知。
+    这里只显示该终端实收的 UDP 内容，通知正文应为原文（不含内部标识）。</p>
+  <div class="row">
+    <button type="button" id="sim-start">启动模拟终端</button>
+    <button type="button" id="sim-stop" disabled>停止</button>
+    <span id="sim-msg" class="hint"></span>
+  </div>
+  <ul class="sim-list" id="sim-list"></ul>
+</section>
+
+<section>
+  <h2>检修通知（由接收器沿原上游通道主动下发）</h2>
+  <div id="stale-banner" class="stale" style="display:none">
+    页面来自代理重启之前的旧实例，页面上的会话选择已失效。请刷新页面后重新选择。
+  </div>
+  <form method="post" action="{{ url_for('notify') }}" id="notify-form">
+    <input type="hidden" name="boot_id" value="{{ boot_id }}">
+    <div class="row">
+      <label>通知会话
+        <select name="session_id" id="notify-session" style="padding:5px 8px;border-radius:6px">
+          <option value="">（无活动会话）</option>
+        </select>
+      </label>
+    </div>
+    <div class="row" style="display:block">
+      <label for="notify-body">通知正文</label>
+      <textarea id="notify-body" name="body" rows="3"
+        maxlength="{{ notify_max_bytes }}"
+        placeholder="例：请于 10:30 前断开遥测终端电源，准备检修。"></textarea>
+    </div>
+    <div class="row">
+      <button type="submit" id="notify-send" disabled>发送通知</button>
+      <span class="hint">代理把通知原文交给所选会话的接收器；接收器沿原上游 UDP 通道主动下发。
+        等待确认最长 {{ confirm_timeout }}s：确认后显示「已转发」，超时显示「未确认」并作废。</span>
+    </div>
+  </form>
+  <table style="margin-top:10px">
+    <thead><tr><th>时间</th><th>通知</th><th>会话</th><th>终端</th><th>接收器</th><th>正文</th><th>状态</th><th>说明</th></tr></thead>
+    <tbody id="notifications"><tr><td colspan="8">加载中…</td></tr></tbody>
+  </table>
+</section>
+
+<section>
   <h2>活动会话 <span class="hint">（每 2 秒自动刷新）</span></h2>
   <table>
-    <thead><tr><th>ID</th><th>客户端</th><th>固定接收器</th><th>上游端口</th><th>状态</th><th>空闲(s)</th><th>存活(s)</th></tr></thead>
-    <tbody id="sessions"><tr><td colspan="7">加载中…</td></tr></tbody>
+    <thead><tr><th>ID</th><th>客户端</th><th>固定接收器</th><th>上游端口</th><th>状态</th><th>空闲(s)</th><th>存活(s)</th><th></th></tr></thead>
+    <tbody id="sessions"><tr><td colspan="8">加载中…</td></tr></tbody>
   </table>
 </section>
 
@@ -100,16 +160,147 @@
 </section>
 
 <script>
+const PAGE_BOOT = {{ boot_id|tojson }};
 function esc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+let selected = null;       // {id, token}
+let selectedSim = null;    // 模拟终端 id
+let stale = false;
+
+function markStale(msg) {
+  stale = true;
+  const banner = document.getElementById('stale-banner');
+  banner.textContent = msg;
+  banner.style.display = '';
+  document.getElementById('notify-send').disabled = true;
+}
+
+function renderSessions(s) {
+  const simBySession = {};
+  (s.sim || []).forEach(x => { simBySession[x.client] = x; });
+  const ss = s.sessions.map(x => {
+    const isSim = !!simBySession[x.client];
+    const sel = selected && selected.id === x.id;
+    return `<tr><td>${x.id}</td><td>${esc(x.client)}${isSim ? ' <span class="badge forwarded">模拟终端</span>' : ''}</td>` +
+      `<td><b>${esc(x.receiver)}</b></td><td>${x.upstream_port ?? ''}</td>` +
+      `<td>${esc(x.state)}</td><td>${x.idle}</td><td>${x.age}</td>` +
+      `<td>${sel ? '<span class="hint">已选中</span>' : ''}</td></tr>`;
+  });
+  document.getElementById('sessions').innerHTML =
+    ss.join('') || '<tr><td colspan="8">（无活动会话）</td></tr>';
+}
+
+function renderSessionPicker(s) {
+  const picker = document.getElementById('notify-session');
+  const prev = picker.value;
+  picker.innerHTML = '';
+  if (!s.sessions.length) {
+    picker.innerHTML = '<option value="">（无活动会话）</option>';
+    selected = null;
+    document.getElementById('notify-send').disabled = true;
+    return;
+  }
+  s.sessions.forEach(x => {
+    const opt = document.createElement('option');
+    opt.value = String(x.id);
+    opt.dataset.token = x.token;
+    opt.textContent = `#${x.id} ${x.client} → 接收器 ${x.receiver}（空闲 ${x.idle}s）`;
+    picker.appendChild(opt);
+  });
+  // 保留页面上的选择；若该会话已不存在则要求重选（旧选择不得被悄悄换成新会话）。
+  if (selected) {
+    const still = s.sessions.find(x => x.id === selected.id && x.token === selected.token);
+    if (!still) {
+      markStale('所选会话已过期或已重建，页面上的选择已失效。请重新选择一条活动会话。');
+      selected = null;
+      picker.value = '';
+    } else {
+      picker.value = String(selected.id);
+    }
+  } else if (prev && s.sessions.some(x => String(x.id) === prev)) {
+    picker.value = prev;
+  }
+  syncSelection();
+}
+
+function syncSelection() {
+  const picker = document.getElementById('notify-session');
+  const opt = picker.selectedOptions[0];
+  if (!opt || !opt.value) {
+    selected = null;
+  } else {
+    selected = { id: Number(opt.value), token: opt.dataset.token };
+  }
+  // 无 JS 直接提交时也带上会话令牌（保持与下拉当前选项一致）。
+  let tok = document.getElementById('notify-token');
+  if (!tok) {
+    tok = document.createElement('input');
+    tok.type = 'hidden'; tok.name = 'session_token'; tok.id = 'notify-token';
+    document.getElementById('notify-form').prepend(tok);
+  }
+  tok.value = selected ? selected.token : '';
+  document.getElementById('notify-send').disabled = stale || !selected;
+}
+
+function renderNotifications(s) {
+  const rows = (s.notifications || []).map(n =>
+    `<tr><td>${esc(n.created)}</td><td class="mono">${esc(n.id.slice(0, 8))}</td>` +
+    `<td>${n.session_id}</td><td>${esc(n.client)}</td><td>${esc(n.receiver)}</td>` +
+    `<td>${esc(n.body)}</td><td><span class="badge ${esc(n.state)}">${esc(n.state_label)}</span></td>` +
+    `<td>${esc(n.note)}</td></tr>`);
+  document.getElementById('notifications').innerHTML =
+    rows.join('') || '<tr><td colspan="8" class="empty">（暂无通知）</td></tr>';
+}
+
+function renderSim(s) {
+  const list = document.getElementById('sim-list');
+  const sims = s.sim || [];
+  document.getElementById('sim-stop').disabled = !sims.length;
+  if (!sims.length) { list.innerHTML = '<li class="empty">（未启动模拟终端）</li>'; return; }
+  list.innerHTML = sims.map((sim, idx) => {
+    const items = sim.received.length
+      ? sim.received.map(r => `<li><span class="hint">${esc(r.ts)}</span> ` +
+          `<span class="mono">${esc(r.raw)}</span> <span class="hint">（${r.len}B）</span></li>`).join('')
+      : '<li class="empty">（暂无实收 UDP 内容）</li>';
+    return `<li><div class="hdr"><b>模拟终端 ${idx + 1}</b>
+      <code>${esc(sim.client)}</code>
+      <button type="button" class="sim-select" data-sim="${esc(sim.id)}">在通知中选择</button></div>
+      <ul class="sim-list">${items}</ul></li>`;
+  }).join('');
+  list.querySelectorAll('.sim-select').forEach(btn => {
+    btn.addEventListener('click', () => selectSimClient(btn.dataset.sim));
+  });
+}
+
+let lastState = null;
+function selectSimClient(simId) {
+  if (!lastState) return;
+  const sim = (lastState.sim || []).find(x => x.id === simId);
+  if (!sim) return;
+  const sess = lastState.sessions.find(x => x.client === sim.client);
+  if (!sess) { document.getElementById('sim-msg').textContent = '模拟终端暂无活动会话，稍候再试'; return; }
+  const picker = document.getElementById('notify-session');
+  picker.value = String(sess.id);
+  selected = { id: sess.id, token: sess.token };
+  stale = false;
+  document.getElementById('stale-banner').style.display = 'none';
+  document.getElementById('notify-token').value = sess.token;
+  document.getElementById('notify-send').disabled = false;
+  document.getElementById('notify-body').focus();
+}
+
 async function refresh() {
   try {
-    const s = await (await fetch('/api/state')).json();
+    const s = await (await fetch('/api/state', {cache: 'no-store'})).json();
+    lastState = s;
+    if (s.boot_id !== PAGE_BOOT) {
+      markStale('代理已重启，本页面来自旧实例，页面上的选择一律无效。请刷新页面后重新选择。');
+      return;
+    }
     document.getElementById('target').textContent = s.target;
-    const ss = s.sessions.map(x =>
-      `<tr><td>${x.id}</td><td>${esc(x.client)}</td><td><b>${esc(x.receiver)}</b></td>` +
-      `<td>${x.upstream_port ?? ''}</td><td>${esc(x.state)}</td><td>${x.idle}</td><td>${x.age}</td></tr>`);
-    document.getElementById('sessions').innerHTML =
-      ss.join('') || '<tr><td colspan="7">（无活动会话）</td></tr>';
+    renderSessions(s);
+    renderSessionPicker(s);
+    renderNotifications(s);
+    renderSim(s);
     const ms = s.messages.map(m =>
       `<tr><td>${m.id}</td><td>${esc(m.ts)}</td><td>${esc(m.client)}</td><td>${m.session_id || ''}</td>` +
       `<td>${esc(m.direction)}</td><td>${esc(m.receiver)}</td><td>${esc(m.payload)}</td><td>${esc(m.note)}</td></tr>`);
@@ -117,6 +308,72 @@ async function refresh() {
       ms.join('') || '<tr><td colspan="8">（暂无日志）</td></tr>';
   } catch (e) { /* 下次再试 */ }
 }
+
+document.getElementById('notify-session').addEventListener('change', () => {
+  // 值班员手动重选后，旧选择失效状态解除（仍需是当前活动会话）。
+  stale = false;
+  document.getElementById('stale-banner').style.display = 'none';
+  syncSelection();
+});
+
+document.getElementById('notify-form').addEventListener('submit', async (ev) => {
+  if (!selected) { ev.preventDefault(); return; }
+  ev.preventDefault();
+  const body = document.getElementById('notify-body').value.trim();
+  if (!body) { markStale('通知正文不能为空。'); return; }
+  const btn = document.getElementById('notify-send');
+  btn.disabled = true; btn.textContent = '等待确认…';
+  try {
+    const res = await fetch('/api/notify', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        boot_id: PAGE_BOOT, session_id: selected.id,
+        session_token: selected.token, body: body,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      markStale(data.error || '通知未发出');
+    } else {
+      const n = data.notification;
+      const msg = n.state === 'forwarded'
+        ? `通知 ${n.id.slice(0, 8)} 已转发（接收器 ${n.receiver} 已确认下发）`
+        : `通知 ${n.id.slice(0, 8)} ${n.state_label}：${n.note}（已作废）`;
+      document.getElementById('sim-msg').textContent = msg;
+      document.getElementById('notify-body').value = '';
+    }
+  } catch (e) {
+    markStale('通知请求失败：' + e);
+  } finally {
+    btn.textContent = '发送通知';
+    refresh();
+  }
+});
+
+document.getElementById('sim-start').addEventListener('click', async () => {
+  const msg = document.getElementById('sim-msg');
+  msg.textContent = '启动中…';
+  try {
+    const r = await fetch('/api/sim/start', {method: 'POST'});
+    const d = await r.json();
+    msg.textContent = d.ok ? `已启动模拟终端 ${d.sim.client}` : (d.error || '启动失败');
+  } catch (e) { msg.textContent = '启动失败：' + e; }
+  refresh();
+});
+
+document.getElementById('sim-stop').addEventListener('click', async () => {
+  if (!lastState || !(lastState.sim || []).length) return;
+  const id = lastState.sim[0].id;
+  await fetch('/api/sim/stop', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: 'sim_id=' + encodeURIComponent(id),
+  });
+  document.getElementById('sim-msg').textContent = '已停止模拟终端';
+  refresh();
+});
+
 refresh();
 setInterval(refresh, 2000);
 </script>
